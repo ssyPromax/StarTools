@@ -237,11 +237,24 @@ class Handler(BaseHTTPRequestHandler):
     def send_error_json(self, message: str, status: int = HTTPStatus.BAD_REQUEST) -> None:
         self.send_json({"error": message}, int(status))
 
-    def send_bytes(self, data: bytes, content_type: str, status: int = 200) -> None:
+    def send_bytes(
+        self,
+        data: bytes,
+        content_type: str,
+        status: int = 200,
+        download_filename: str | None = None,
+    ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        if download_filename:
+            safe = re.sub(r'[\\/:*?"<>|\r\n]+', "_", download_filename).strip() or "download"
+            encoded = quote(safe)
+            self.send_header(
+                "Content-Disposition",
+                f'attachment; filename="{safe}"; filename*=UTF-8''{encoded}',
+            )
         self.end_headers()
         self.wfile.write(data)
 
@@ -265,7 +278,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(read_metadata(path))
                 return
             if parsed.path.startswith("/results/"):
-                self.handle_result_file(parsed.path)
+                self.handle_result_file(parsed.path, parse_qs(parsed.query))
                 return
             if parsed.path == "/api/star-map-tile":
                 self.handle_tile(parse_qs(parsed.query))
@@ -277,7 +290,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(constellation_overlays())
                 return
             if parsed.path.startswith("/output/"):
-                self.handle_output(parsed.path)
+                self.handle_output(parsed.path, parse_qs(parsed.query))
                 return
             self.handle_static(parsed.path)
         except Exception as exc:  # noqa: BLE001
@@ -423,7 +436,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"updated": path.name, "record": catalog_record(path, catalog)})
 
 
-    def handle_result_file(self, url_path: str) -> None:
+    def handle_result_file(self, url_path: str, query: dict | None = None) -> None:
         relative = url_path.removeprefix("/results/")
         parts = Path(relative).parts
         if len(parts) != 2:
@@ -438,7 +451,11 @@ class Handler(BaseHTTPRequestHandler):
         if RESULTS_DIR.resolve() not in path.parents or not path.is_file():
             raise FileNotFoundError(relative)
         content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        self.send_bytes(path.read_bytes(), content_type)
+        query = query or {}
+        dl_name = None
+        if query.get("download", [""])[0] in ("1", "true", "yes"):
+            dl_name = unquote(query.get("filename", [path.name])[0]) or path.name
+        self.send_bytes(path.read_bytes(), content_type, download_filename=dl_name)
 
     def do_DELETE(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
@@ -658,14 +675,18 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     # ---------- 静态文件 ----------
-    def handle_output(self, url_path: str) -> None:
+    def handle_output(self, url_path: str, query: dict | None = None) -> None:
         name = unquote(url_path[len("/output/"):])
         target = (OUTPUT_DIR / name).resolve()
         if OUTPUT_DIR.resolve() not in target.parents or not target.is_file():
             self.send_error_json("文件不存在", HTTPStatus.NOT_FOUND)
             return
         content_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-        self.send_bytes(target.read_bytes(), content_type)
+        query = query or {}
+        dl_name = None
+        if query.get("download", [""])[0] in ("1", "true", "yes"):
+            dl_name = unquote(query.get("filename", [target.name])[0]) or target.name
+        self.send_bytes(target.read_bytes(), content_type, download_filename=dl_name)
 
     def handle_static(self, url_path: str) -> None:
         route = "/index.html" if url_path in ("/", "") else url_path
