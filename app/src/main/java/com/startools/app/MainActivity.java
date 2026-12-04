@@ -50,7 +50,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 public class MainActivity extends AppCompatActivity {
-    private static final String DATA_VERSION = "0.3";
+    private static final String DATA_VERSION = "0.3.2";
     private WebView webView;
     private LinearLayout loadingOverlay;
     private TextView statusText;

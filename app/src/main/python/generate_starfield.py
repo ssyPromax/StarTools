@@ -23,13 +23,14 @@ import os
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 ROOT = Path(os.environ.get("STAR_TOOLS_ROOT") or Path(__file__).resolve().parent)
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tycho2_catalog import DEFAULT_CATALOG, Tycho2Catalog, gnomonic_project  # noqa: E402
+from chinese_star_names import chinese_name_for_tyc  # noqa: E402
 
 
 def mag_to_flux(mag: np.ndarray, zero_point: float, gamma: float) -> np.ndarray:
@@ -149,6 +150,118 @@ def project_to_pixels(
     return np.column_stack((px, py))
 
 
+
+
+def _load_label_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """Load a CJK-capable font on Android/Linux with safe fallback."""
+    candidates = [
+        "/system/fonts/NotoSansCJK-Regular.ttc",
+        "/system/fonts/NotoSerifCJK-Regular.ttc",
+        "/system/fonts/DroidSansFallback.ttf",
+        "/system/fonts/MiSans-Regular.ttf",
+        "/system/fonts/HarmonyOS_Sans_SC_Regular.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]
+    for font_path in candidates:
+        if os.path.isfile(font_path):
+            try:
+                return ImageFont.truetype(font_path, size=size)
+            except Exception:
+                continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _annotate_star_names(image_rgb: Image.Image, truth_stars: list[dict]) -> Image.Image:
+    """Draw star names and subtle markers directly onto the generated starfield image."""
+    if not truth_stars:
+        return image_rgb
+    width, height = image_rgb.size
+    scale = max(1.0, min(width, height) / 1000.0)
+    font_size = max(13, int(round(15 * scale)))
+    font = _load_label_font(font_size)
+    ring_r = max(5, int(round(7 * scale)))
+    pad_x = max(4, int(round(5 * scale)))
+    pad_y = max(2, int(round(3 * scale)))
+
+    base = image_rgb.convert("RGBA")
+    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    # Prioritize stars with Chinese names and brightest magnitudes first
+    ordered = sorted(
+        truth_stars,
+        key=lambda s: (0 if s.get("chinese_name") else 1, float(s.get("vt_mag", 99.0))),
+    )
+    placed_boxes: list[tuple[int, int, int, int]] = []
+    max_labels = 60
+
+    for star in ordered:
+        if len(placed_boxes) >= max_labels:
+            break
+        x = float(star["x"])
+        y = float(star["y"])
+        cn = str(star.get("chinese_name") or "").strip()
+        tyc = str(star.get("tycho_id") or f"#{star['id']}").strip()
+        label = cn if cn else tyc
+
+        bbox = draw.textbbox((0, 0), label, font=font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        box_w = tw + pad_x * 2
+        box_h = th + pad_y * 2
+
+        # Try 4 anchor positions around the star to avoid collisions and edge clipping
+        candidates = [
+            (int(round(x + ring_r + 4)), int(round(y - box_h / 2))),
+            (int(round(x - ring_r - 4 - box_w)), int(round(y - box_h / 2))),
+            (int(round(x - box_w / 2)), int(round(y - ring_r - 4 - box_h))),
+            (int(round(x - box_w / 2)), int(round(y + ring_r + 4))),
+        ]
+        chosen = None
+        for lx, ly in candidates:
+            if lx < 4 or ly < 4 or lx + box_w > width - 4 or ly + box_h > height - 4:
+                continue
+            cand_box = (lx - 2, ly - 2, lx + box_w + 2, ly + box_h + 2)
+            if any(
+                not (cand_box[2] < b[0] or cand_box[0] > b[2] or cand_box[3] < b[1] or cand_box[1] > b[3])
+                for b in placed_boxes
+            ):
+                continue
+            chosen = (lx, ly, cand_box)
+            break
+
+        if chosen is None:
+            continue
+
+        lx, ly, cand_box = chosen
+        placed_boxes.append(cand_box)
+
+        ring_color = (255, 230, 109, 215) if cn else (112, 232, 255, 190)
+        text_color = (255, 238, 145, 255) if cn else (176, 240, 255, 245)
+
+        draw.ellipse(
+            (x - ring_r, y - ring_r, x + ring_r, y + ring_r),
+            outline=ring_color,
+            width=max(1, int(round(1.5 * scale))),
+        )
+        draw.rounded_rectangle(
+            (lx, ly, lx + box_w, ly + box_h),
+            radius=max(3, int(round(4 * scale))),
+            fill=(6, 12, 22, 185),
+            outline=(ring_color[0], ring_color[1], ring_color[2], 120),
+            width=1,
+        )
+        draw.text((lx + pad_x - bbox[0], ly + pad_y - bbox[1]), label, font=font, fill=text_color)
+
+    return Image.alpha_composite(base, overlay).convert("RGB")
+
+
 def render_starfield(
     center_ra: float,
     center_dec: float,
@@ -171,6 +284,7 @@ def render_starfield(
     gamma: float = 0.70,
     seed: int = 2026,
     catalog_path: Path | str = DEFAULT_CATALOG,
+    show_star_names: bool = False,
 ) -> tuple[Image.Image, dict, dict]:
     if render_style not in {"realistic", "ideal"}:
         raise ValueError("render_style must be 'realistic' or 'ideal'")
@@ -235,6 +349,8 @@ def render_starfield(
             _add_star_kernel(canvas, x, y, amp, local_sigma, local_trail, trail_angle + rng.normal(0, 0.08))
         else:
             _add_star_kernel(canvas, x, y, amp, star_sigma, 0.0, trail_angle)
+        tyc_id = catalog.designation(int(view.indices[row]))
+        cn_name = chinese_name_for_tyc(tyc_id)
         truth_stars.append(
             {
                 "id": out_id,
@@ -242,7 +358,9 @@ def render_starfield(
                 "y": round(float(y), 6),
                 "brightness": round(float(amp), 6),
                 "peak": round(float(amp + background), 6),
-                "tycho_id": catalog.designation(int(view.indices[row])),
+                "tycho_id": tyc_id,
+                "chinese_name": cn_name,
+                "display_name": f"{cn_name} · {tyc_id}" if cn_name else tyc_id,
                 "ra": round(float(view.ra[row]), 10),
                 "dec": round(float(view.dec[row]), 10),
                 "vt_mag": round(float(view.mag[row]), 4),
@@ -270,6 +388,9 @@ def render_starfield(
         canvas = np.clip(canvas, 0, 255).astype(np.uint8)
         image = Image.fromarray(canvas, mode="L").filter(ImageFilter.GaussianBlur(radius=0.15))
         image_rgb = Image.merge("RGB", (image, image, image))
+
+    if show_star_names:
+        image_rgb = _annotate_star_names(image_rgb, truth_stars)
 
     stars_json = {
         "image": {

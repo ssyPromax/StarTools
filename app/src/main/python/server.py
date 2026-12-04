@@ -623,6 +623,7 @@ class Handler(BaseHTTPRequestHandler):
             star_gain=float(payload.get("star_gain", 2.0)),
             seed=seed,
             catalog_path=DEFAULT_CATALOG,
+            show_star_names=bool(payload.get("show_star_names", False)),
         )
 
         requested = str(payload.get("name", "")).strip()
@@ -664,6 +665,7 @@ class Handler(BaseHTTPRequestHandler):
                     "fov_height_deg": fov_height,
                     "width": width,
                     "height": height,
+                    "show_star_names": bool(payload.get("show_star_names", False)),
                 },
                 "downloads": {
                     "stars": f"/output/{quote(stars_path.name)}",
