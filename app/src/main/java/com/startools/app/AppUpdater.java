@@ -25,14 +25,27 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * Checks GitHub Releases in the background, silently downloads newer APK releases,
- * and prompts the user to install once ready.
+ * Checks GitHub Releases in the background without hitting unauthenticated API rate limits
+ * (uses web /releases/latest redirect + expanded_assets first, with API fallback),
+ * silently downloads newer APK releases, and prompts the user to install once ready.
  */
 public class AppUpdater {
+    private static final String REPO_PATH = "ssyPromax/StarTools";
+    private static final String LATEST_RELEASE_WEB =
+            "https://github.com/" + REPO_PATH + "/releases/latest";
+    private static final String EXPANDED_ASSETS_PREFIX =
+            "https://github.com/" + REPO_PATH + "/releases/expanded_assets/";
     private static final String LATEST_RELEASE_API =
-            "https://api.github.com/repos/ssyPromax/StarTools/releases/latest";
+            "https://api.github.com/repos/" + REPO_PATH + "/releases/latest";
+    private static final String USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
+
+    private static final Pattern APK_HREF_PATTERN =
+            Pattern.compile("href=\"(/" + REPO_PATH + "/releases/download/[^\"]+\\.apk)\"");
 
     private final Activity activity;
     private final ExecutorService executor;
@@ -99,6 +112,89 @@ public class AppUpdater {
     }
 
     private ReleaseInfo fetchLatestRelease() throws Exception {
+        try {
+            ReleaseInfo viaWeb = fetchLatestReleaseViaWeb();
+            if (viaWeb != null && viaWeb.apkUrl != null) {
+                return viaWeb;
+            }
+        } catch (Exception ignored) {
+            // Fall through to GitHub REST API fallback
+        }
+        return fetchLatestReleaseViaApi();
+    }
+
+    /**
+     * Uses GitHub's public /releases/latest 302 redirect and /releases/expanded_assets/<tag>
+     * which are not subject to the 60 req/hr unauthenticated api.github.com IP rate limit (HTTP 403).
+     */
+    private ReleaseInfo fetchLatestReleaseViaWeb() throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(LATEST_RELEASE_WEB).openConnection();
+        conn.setRequestMethod("GET");
+        conn.setInstanceFollowRedirects(false);
+        conn.setConnectTimeout(10000);
+        conn.setReadTimeout(15000);
+        conn.setRequestProperty("User-Agent", USER_AGENT);
+
+        int code = conn.getResponseCode();
+        String location = conn.getHeaderField("Location");
+        conn.disconnect();
+
+        if ((code != HttpURLConnection.HTTP_MOVED_TEMP
+                && code != HttpURLConnection.HTTP_MOVED_PERM
+                && code != HttpURLConnection.HTTP_SEE_OTHER
+                && code != 307 && code != 308)
+                || location == null || !location.contains("/releases/tag/")) {
+            throw new IllegalStateException("HTTP " + code);
+        }
+
+        int idx = location.lastIndexOf("/releases/tag/");
+        String tagName = location.substring(idx + "/releases/tag/".length()).trim();
+        int qIdx = tagName.indexOf('?');
+        if (qIdx >= 0) tagName = tagName.substring(0, qIdx);
+        String version = normalizeVersion(tagName);
+        if (version.isEmpty()) return null;
+
+        String apkUrl = findApkUrlInExpandedAssets(tagName);
+        if (apkUrl == null) {
+            apkUrl = "https://github.com/" + REPO_PATH
+                    + "/releases/download/" + tagName
+                    + "/StarTools-" + tagName + "-arm64.apk";
+        }
+        return new ReleaseInfo(version, "", apkUrl, -1);
+    }
+
+    private String findApkUrlInExpandedAssets(String tagName) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(EXPANDED_ASSETS_PREFIX + tagName).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(15000);
+            conn.setRequestProperty("User-Agent", USER_AGENT);
+            if (conn.getResponseCode() != HttpURLConnection.HTTP_OK) {
+                return null;
+            }
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    sb.append(line).append('\n');
+                }
+            }
+            Matcher m = APK_HREF_PATTERN.matcher(sb.toString());
+            if (m.find()) {
+                return "https://github.com" + m.group(1);
+            }
+        } catch (Exception ignored) {
+            // Fallback to conventional asset name
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return null;
+    }
+
+    private ReleaseInfo fetchLatestReleaseViaApi() throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(LATEST_RELEASE_API).openConnection();
         conn.setRequestMethod("GET");
         conn.setConnectTimeout(10000);
@@ -108,6 +204,7 @@ public class AppUpdater {
 
         int code = conn.getResponseCode();
         if (code != HttpURLConnection.HTTP_OK) {
+            conn.disconnect();
             throw new IllegalStateException("HTTP " + code);
         }
 
@@ -161,6 +258,12 @@ public class AppUpdater {
 
         File temp = new File(updatesDir, "StarTools-" + safeVer + ".apk.part");
         HttpURLConnection conn = openFollowingRedirects(release.apkUrl, 5);
+        long expectedLen = conn.getContentLengthLong();
+        if (target.isFile() && expectedLen > 0 && target.length() == expectedLen) {
+            conn.disconnect();
+            return target;
+        }
+
         try (InputStream in = new BufferedInputStream(conn.getInputStream());
              FileOutputStream out = new FileOutputStream(temp)) {
             byte[] buffer = new byte[32768];
@@ -189,7 +292,7 @@ public class AppUpdater {
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(15000);
             conn.setReadTimeout(60000);
-            conn.setRequestProperty("User-Agent", "StarTools-Android/" + getCurrentVersion());
+            conn.setRequestProperty("User-Agent", USER_AGENT);
             int code = conn.getResponseCode();
             if (code == HttpURLConnection.HTTP_MOVED_TEMP
                     || code == HttpURLConnection.HTTP_MOVED_PERM
@@ -215,7 +318,7 @@ public class AppUpdater {
     private void showInstallPrompt(ReleaseInfo release, File apkFile) {
         if (activity.isFinishing() || activity.isDestroyed()) return;
         String notes = release.notes.isEmpty()
-                ? "新版本已在后台下载完成，是否立即安装？"
+                ? "新版本 v" + release.version + " 已在后台下载完成，是否立即安装？"
                 : "新版本已在后台下载完成：\n\n" + release.notes;
         new AlertDialog.Builder(activity)
                 .setTitle("发现新版本 v" + release.version)
