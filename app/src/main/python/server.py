@@ -633,9 +633,14 @@ class Handler(BaseHTTPRequestHandler):
         target = unique_target(stem, ".png")
         image.save(target)
         tag = target.stem
-        labeled_target = unique_target(f"{tag}_labeled", ".png")
-        labeled_image = _annotate_star_names(image.copy(), stars_json["stars"])
-        labeled_image.save(labeled_target)
+        labeled_name_target = unique_target(f"{tag}_name", ".png")
+        labeled_code_target = unique_target(f"{tag}_code", ".png")
+        labeled_both_target = unique_target(f"{tag}_both", ".png")
+        _annotate_star_names(image.copy(), stars_json["stars"], "name").save(labeled_name_target)
+        _annotate_star_names(image.copy(), stars_json["stars"], "code").save(labeled_code_target)
+        _annotate_star_names(image.copy(), stars_json["stars"], "both").save(labeled_both_target)
+        named_star_count = sum(1 for s in stars_json["stars"] if str(s.get("chinese_name") or "").strip())
+
         stars_path = unique_target(f"{tag}_stars", ".json")
         truth_path = unique_target(f"{tag}_truth", ".json")
         stars_path.write_text(json.dumps(stars_json, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -647,7 +652,12 @@ class Handler(BaseHTTPRequestHandler):
                 "image": {
                     "name": target.name,
                     "preview_url": f"/output/{quote(target.name)}?v=1",
-                    "labeled_preview_url": f"/output/{quote(labeled_target.name)}?v=1",
+                    "labeled_previews": {
+                        "name": f"/output/{quote(labeled_name_target.name)}?v=1",
+                        "code": f"/output/{quote(labeled_code_target.name)}?v=1",
+                        "both": f"/output/{quote(labeled_both_target.name)}?v=1",
+                    },
+                    "named_star_count": named_star_count,
                     "width": width,
                     "height": height,
                     "fov_width_deg": fov_width,
@@ -675,7 +685,11 @@ class Handler(BaseHTTPRequestHandler):
                     "stars": f"/output/{quote(stars_path.name)}",
                     "truth": f"/output/{quote(truth_path.name)}",
                     "image": f"/output/{quote(target.name)}",
-                    "labeled_image": f"/output/{quote(labeled_target.name)}",
+                    "labeled_images": {
+                        "name": f"/output/{quote(labeled_name_target.name)}",
+                        "code": f"/output/{quote(labeled_code_target.name)}",
+                        "both": f"/output/{quote(labeled_both_target.name)}",
+                    },
                 },
             },
             HTTPStatus.CREATED,

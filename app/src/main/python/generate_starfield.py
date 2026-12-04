@@ -177,10 +177,23 @@ def _load_label_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
         return ImageFont.load_default()
 
 
-def _annotate_star_names(image_rgb: Image.Image, truth_stars: list[dict]) -> Image.Image:
-    """Draw star names and subtle markers directly onto the generated starfield image."""
+def _annotate_star_names(
+    image_rgb: Image.Image,
+    truth_stars: list[dict],
+    label_mode: str = "both",
+) -> Image.Image:
+    """Draw star names/designations and subtle markers onto the generated starfield image.
+
+    label_mode:
+      - "name": Chinese star name only (skips stars without a Chinese name)
+      - "code": Tycho-2 designation only (e.g. TYC 2642-2929-1)
+      - "both": Chinese name + TYC designation when available, otherwise TYC designation
+    """
     if not truth_stars:
         return image_rgb
+    if label_mode not in {"name", "code", "both"}:
+        label_mode = "both"
+
     width, height = image_rgb.size
     scale = max(1.0, min(width, height) / 1000.0)
     font_size = max(13, int(round(15 * scale)))
@@ -193,11 +206,17 @@ def _annotate_star_names(image_rgb: Image.Image, truth_stars: list[dict]) -> Ima
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    # Prioritize stars with Chinese names and brightest magnitudes first
-    ordered = sorted(
-        truth_stars,
-        key=lambda s: (0 if s.get("chinese_name") else 1, float(s.get("vt_mag", 99.0))),
-    )
+    if label_mode == "name":
+        candidates_stars = [s for s in truth_stars if str(s.get("chinese_name") or "").strip()]
+        ordered = sorted(candidates_stars, key=lambda s: float(s.get("vt_mag", 99.0)))
+    elif label_mode == "code":
+        ordered = sorted(truth_stars, key=lambda s: float(s.get("vt_mag", 99.0)))
+    else:
+        ordered = sorted(
+            truth_stars,
+            key=lambda s: (0 if s.get("chinese_name") else 1, float(s.get("vt_mag", 99.0))),
+        )
+
     placed_boxes: list[tuple[int, int, int, int]] = []
     max_labels = 60
 
@@ -208,7 +227,16 @@ def _annotate_star_names(image_rgb: Image.Image, truth_stars: list[dict]) -> Ima
         y = float(star["y"])
         cn = str(star.get("chinese_name") or "").strip()
         tyc = str(star.get("tycho_id") or f"#{star['id']}").strip()
-        label = cn if cn else tyc
+
+        if label_mode == "name":
+            label = cn
+        elif label_mode == "code":
+            label = tyc
+        else:
+            label = f"{cn} · {tyc}" if cn else tyc
+
+        if not label:
+            continue
 
         bbox = draw.textbbox((0, 0), label, font=font)
         tw = bbox[2] - bbox[0]
@@ -216,7 +244,6 @@ def _annotate_star_names(image_rgb: Image.Image, truth_stars: list[dict]) -> Ima
         box_w = tw + pad_x * 2
         box_h = th + pad_y * 2
 
-        # Try 4 anchor positions around the star to avoid collisions and edge clipping
         candidates = [
             (int(round(x + ring_r + 4)), int(round(y - box_h / 2))),
             (int(round(x - ring_r - 4 - box_w)), int(round(y - box_h / 2))),
@@ -242,8 +269,9 @@ def _annotate_star_names(image_rgb: Image.Image, truth_stars: list[dict]) -> Ima
         lx, ly, cand_box = chosen
         placed_boxes.append(cand_box)
 
-        ring_color = (255, 230, 109, 215) if cn else (112, 232, 255, 190)
-        text_color = (255, 238, 145, 255) if cn else (176, 240, 255, 245)
+        has_cn = bool(cn) and label_mode != "code"
+        ring_color = (255, 230, 109, 215) if has_cn else (112, 232, 255, 190)
+        text_color = (255, 238, 145, 255) if has_cn else (176, 240, 255, 245)
 
         draw.ellipse(
             (x - ring_r, y - ring_r, x + ring_r, y + ring_r),
@@ -260,7 +288,6 @@ def _annotate_star_names(image_rgb: Image.Image, truth_stars: list[dict]) -> Ima
         draw.text((lx + pad_x - bbox[0], ly + pad_y - bbox[1]), label, font=font, fill=text_color)
 
     return Image.alpha_composite(base, overlay).convert("RGB")
-
 
 def render_starfield(
     center_ra: float,
