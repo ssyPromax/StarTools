@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 
 from PIL import ExifTags, Image
 
-from generate_starfield import render_starfield
+from generate_starfield import _annotate_star_names, render_starfield
 from star_detector import (
     DetectorConfig,
     FITS_EXTENSIONS,
@@ -623,7 +623,7 @@ class Handler(BaseHTTPRequestHandler):
             star_gain=float(payload.get("star_gain", 2.0)),
             seed=seed,
             catalog_path=DEFAULT_CATALOG,
-            show_star_names=bool(payload.get("show_star_names", False)),
+            show_star_names=False,
         )
 
         requested = str(payload.get("name", "")).strip()
@@ -633,6 +633,9 @@ class Handler(BaseHTTPRequestHandler):
         target = unique_target(stem, ".png")
         image.save(target)
         tag = target.stem
+        labeled_target = unique_target(f"{tag}_labeled", ".png")
+        labeled_image = _annotate_star_names(image.copy(), stars_json["stars"])
+        labeled_image.save(labeled_target)
         stars_path = unique_target(f"{tag}_stars", ".json")
         truth_path = unique_target(f"{tag}_truth", ".json")
         stars_path.write_text(json.dumps(stars_json, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -644,6 +647,7 @@ class Handler(BaseHTTPRequestHandler):
                 "image": {
                     "name": target.name,
                     "preview_url": f"/output/{quote(target.name)}?v=1",
+                    "labeled_preview_url": f"/output/{quote(labeled_target.name)}?v=1",
                     "width": width,
                     "height": height,
                     "fov_width_deg": fov_width,
@@ -671,6 +675,7 @@ class Handler(BaseHTTPRequestHandler):
                     "stars": f"/output/{quote(stars_path.name)}",
                     "truth": f"/output/{quote(truth_path.name)}",
                     "image": f"/output/{quote(target.name)}",
+                    "labeled_image": f"/output/{quote(labeled_target.name)}",
                 },
             },
             HTTPStatus.CREATED,
